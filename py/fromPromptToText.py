@@ -1,165 +1,214 @@
-import os
-import re
+#!/usr/bin/env python3
+"""
+Утилита для работы с текстовыми файлами, размеченными тегами:
+    ---start: путь/к/файлу---
+    (содержимое)
+    ---end: путь/к/файлу---
+или
+    ---end---
 
-def split_file_by_tags(input_filename, input_prefixfoldername):
-
-    if not os.path.exists(input_filename):
-        print(f"Ошибка: Файл '{input_filename}' не найден")
-        return
-
-    with open(input_filename, 'r', encoding='utf-8') as f:
-        content = f.read()
-
-    content = fixPythonFile(content)
-
-    pattern = r'---start: (.*?)---(.*?)---end: \1---'
-    matches = re.findall(pattern, content, re.DOTALL)
-
-    for filename, file_content in matches:
-        filename = filename.strip()
-
-        
-        dir_name = os.path.dirname(filename)
-        
-        if (input_prefixfoldername != ""):
-
-            if (dir_name == ""):
-                filename = input_prefixfoldername + "/" + filename
-                dir_name = input_prefixfoldername + "/" + dir_name
-            else:
-                filename = input_prefixfoldername + "/" + dir_name + "/" + filename.replace(dir_name + "/", "")
-                dir_name = input_prefixfoldername + "/" + dir_name
-
-        
-            
-        if dir_name:
-            os.makedirs(dir_name, exist_ok=True)
-            
-        
-        with open(filename, 'w', encoding='utf-8') as f:
-            print("- " + filename)
-            f.write(file_content.strip())
-
-    print(f"Создано файлов: {len(matches)}")
-
+Использование:
+    split: разделить входной файл на отдельные файлы.
+    merge: собрать все файлы из каталога в один файл с тегами.
+"""
 
 import os
-import re
-import subprocess
 import sys
+import argparse
+import re
+import fnmatch
+from pathlib import Path
 
-def run_python_files(input_filename):
-    """
-    Выполняет Python файлы, помеченные тегами ---run: <filename>--- в указанном файле
-    """
-    if not os.path.exists(input_filename):
-        print(f"Ошибка: Файл '{input_filename}' не найден")
-        return
 
-    with open(input_filename, 'r', encoding='utf-8') as f:
+# -------------------- Работа с .gitignore --------------------
+def load_gitignore_patterns(root_dir: Path) -> list:
+    """Читает .gitignore из корня и возвращает список паттернов."""
+    gitignore_path = root_dir / ".gitignore"
+    patterns = []
+    if gitignore_path.is_file():
+        with open(gitignore_path, "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line and not line.startswith("#"):
+                    patterns.append(line)
+    return patterns
+
+
+def is_ignored(path: Path, root_dir: Path, patterns: list) -> bool:
+    """
+    Проверяет, должен ли файл/директория быть проигнорирован.
+    Учитывает:
+        - всегда игнорируются .git, node_modules
+        - паттерны из .gitignore (упрощённая логика)
+    """
+    rel_path = path.relative_to(root_dir).as_posix()
+
+    # Всегда игнорируем .git и node_modules на любом уровне
+    parts = path.parts
+    if ".git" in parts or "node_modules" in parts:
+        return True
+
+    # Проверяем паттерны .gitignore
+    for pat in patterns:
+        # Игнорируем пустые строки
+        if not pat:
+            continue
+        # Обработка отрицания (пропускаем для простоты)
+        if pat.startswith("!"):
+            continue
+
+        # Убираем trailing slash для директорий (fnmatch не понимает)
+        if pat.endswith("/"):
+            pat = pat[:-1]
+
+        # Если паттерн содержит '/' или начинается с '**/', считаем от корня
+        if "/" in pat or pat.startswith("**/"):
+            if fnmatch.fnmatch(rel_path, pat) or fnmatch.fnmatch(rel_path, pat + "/*"):
+                return True
+        else:
+            # Простое имя файла или шаблон без слеша – применяется к любой части пути
+            if any(fnmatch.fnmatch(part, pat) for part in parts):
+                return True
+    return False
+
+
+# -------------------- Режим разделения (split) --------------------
+def split_file(input_file: str, base_dir: str = "."):
+    """
+    Читает input_file, ищет блоки между ---start: ...--- и ---end---,
+    сохраняет содержимое в соответствующие файлы относительно base_dir.
+    """
+    if not os.path.isfile(input_file):
+        print(f"Ошибка: файл '{input_file}' не найден.", file=sys.stderr)
+        sys.exit(1)
+
+    with open(input_file, "r", encoding="utf-8") as f:
         content = f.read()
 
-    content = fixPythonFile(content)
+    pattern = re.compile(
+        r"---start:\s*(.+?)---\s*\n(.*?)\n---end(?::\s*\1)?---",
+        re.DOTALL
+    )
 
-    # Ищем все теги ---run: <filename>---
-    pattern = r'---run:\s*(.*?)\s*---'
-    matches = re.findall(pattern, content)
+    created_files = []
+    for match in pattern.finditer(content):
+        file_path = match.group(1).strip()
+        file_content = match.group(2)
 
-    if not matches:
-        print("Не найдено файлов для выполнения")
-        return
+        full_path = Path(base_dir) / file_path
+        full_path.parent.mkdir(parents=True, exist_ok=True)
 
-    executed_count = 0
-    failed_count = 0
+        with open(full_path, "w", encoding="utf-8") as f_out:
+            f_out.write(file_content)
+        created_files.append(str(full_path))
+        print(f"Создан: {full_path}")
 
-    for filename in matches:
-        filename = filename.strip()
-        
-        if not os.path.exists(filename):
-            print(f"Файл '{filename}' не найден, пропускаем")
-            failed_count += 1
+    if not created_files:
+        print("Не найдено ни одного блока с тегами.")
+    else:
+        print(f"\nГотово. Создано файлов: {len(created_files)}")
+
+
+# -------------------- Режим сборки (merge) --------------------
+def merge_files(root_dir: str, output_file: str):
+    """
+    Рекурсивно обходит root_dir, собирает содержимое всех текстовых файлов
+    (исключая бинарные и игнорируемые по .gitignore) и записывает в output_file.
+    """
+    root_path = Path(root_dir).resolve()
+    output_path = Path(output_file)
+
+    if not root_path.is_dir():
+        print(f"Ошибка: директория '{root_path}' не существует.", file=sys.stderr)
+        sys.exit(1)
+
+    # Загружаем .gitignore из корня
+    gitignore_patterns = load_gitignore_patterns(root_path)
+
+    # Собираем все файлы, кроме игнорируемых
+    all_files = []
+    for entry in root_path.rglob("*"):
+        if not entry.is_file():
             continue
 
-        if not filename.endswith('.py'):
-            print(f"Файл '{filename}' не является Python файлом, пропускаем")
+        # Исключаем сам выходной файл, если он внутри сканируемой директории
+        if entry.resolve() == output_path.resolve():
             continue
 
-        print(f"Запускаем файл: {filename}")
-        print("-" * 50)
+        # Проверяем игнорирование
+        if is_ignored(entry, root_path, gitignore_patterns):
+            continue
 
+        # Проверяем, текстовый ли файл (пробуем прочитать первый байт как utf-8)
         try:
-            # Запускаем Python файл с указанием кодировки
-            env = os.environ.copy()
-            env['PYTHONIOENCODING'] = 'utf-8'
-            
-            result = subprocess.run(
-                [sys.executable, filename],
-                capture_output=True,
-                text=True,
-                encoding='utf-8',
-                errors='replace',
-                timeout=30,
-                env=env
-            )
+            with open(entry, "r", encoding="utf-8") as test:
+                test.read(1)
+        except UnicodeDecodeError:
+            print(f"Пропущен бинарный файл: {entry.relative_to(root_path)}")
+            continue
 
-            # Выводим результат с обработкой кодировки
-            if result.stdout:
-                print("Вывод:")
-                try:
-                    print(result.stdout)
-                except UnicodeEncodeError:
-                    # Если все же возникает ошибка, заменяем проблемные символы
-                    print(result.stdout.encode('utf-8', errors='replace').decode('utf-8'))
-            
-            if result.stderr:
-                print("Ошибки:")
-                try:
-                    print(result.stderr)
-                except UnicodeEncodeError:
-                    print(result.stderr.encode('utf-8', errors='replace').decode('utf-8'))
-            
-            if result.returncode == 0:
-                print(f"Файл '{filename}' выполнен успешно")
-                executed_count += 1
-            else:
-                print(f"Файл '{filename}' завершился с кодом ошибки: {result.returncode}")
-                failed_count += 1
+        all_files.append(entry)
 
-        except subprocess.TimeoutExpired:
-            print(f"Файл '{filename}' превысил время выполнения")
-            failed_count += 1
-        except Exception as e:
-            print(f"Ошибка при выполнении файла '{filename}': {e}")
-            failed_count += 1
+    all_files.sort()
 
-        print("-" * 50)
+    with open(output_path, "w", encoding="utf-8") as out_f:
+        for file_path in all_files:
+            rel_path = file_path.relative_to(root_path).as_posix()
 
-    print(f"\nИтог:")
-    print(f"Успешно выполнено: {executed_count}")
-    print(f"Не удалось выполнить: {failed_count}")
-    print(f"Всего найдено файлов: {len(matches)}")
+            try:
+                with open(file_path, "r", encoding="utf-8") as f_in:
+                    file_content = f_in.read()
+            except Exception as e:
+                print(f"Ошибка чтения {file_path}: {e}", file=sys.stderr)
+                continue
+
+            out_f.write(f"---start: {rel_path}---\n")
+            out_f.write(file_content)
+            if not file_content.endswith("\n"):
+                out_f.write("\n")
+            out_f.write(f"---end: {rel_path}---\n\n")
+            print(f"Добавлен: {rel_path}")
+
+    print(f"\nГотово. Результат сохранён в '{output_path}'")
 
 
+# -------------------- Точка входа --------------------
+def main():
+    parser = argparse.ArgumentParser(
+        description="Разделение/сборка текстовых файлов с тегами ---start: ...--- и ---end---"
+    )
+    parser.add_argument(
+        "input",
+        help="Входной файл (для split) или выходной файл (для merge)"
+    )
+    parser.add_argument(
+        "--merge", "-m",
+        action="store_true",
+        help="Режим сборки: обойти каталог и создать один файл с тегами"
+    )
+    parser.add_argument(
+        "--base-dir", "-b",
+        default=None,
+        help="Базовая директория: для split — куда создавать файлы, для merge — откуда собирать. "
+             "Если не указана в merge, запрашивается интерактивно."
+    )
+    args = parser.parse_args()
 
-def fixPythonFile(text):
-    return text.replace("import .", "import ").replace("from .", "from ")
+    if args.merge:
+        # Режим сборки
+        if args.base_dir:
+            root_dir = args.base_dir
+        else:
+            root_dir = input("Введите путь к корневой директории (префикс): ").strip()
+            if not root_dir:
+                print("Ошибка: путь не может быть пустым.", file=sys.stderr)
+                sys.exit(1)
+        merge_files(root_dir, args.input)
+    else:
+        # Режим разделения
+        base = args.base_dir if args.base_dir else "."
+        split_file(args.input, base)
+
 
 if __name__ == "__main__":
-    if (os.path.isfile("input.txt")):
-        input_filename = "input.txt"
-    else:
-        input_filename = input("Введите имя исходного файла: ")
-
-    input_filename = os.path.abspath(input_filename) 
-
-    input_prefixfoldername = input("Введите имя префикс пути файла: ")
-
-    split_file_by_tags(input_filename, input_prefixfoldername)
-
-    if input_prefixfoldername != "":
-        os.chdir("./" + input_prefixfoldername)
-
-    if (os.path.isfile("requirements.txt")):
-        os.system('pip install -r requirements.txt')
-    
-    run_python_files(input_filename)
+    main()
